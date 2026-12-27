@@ -1,0 +1,84 @@
+name: Build Guitarix VST3 (Windows x64)
+
+on:
+  workflow_dispatch: # Permite ejecutarlo manualmente desde el botón "Run workflow" en tu celular
+  push:
+    branches: [ master, main ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      # 1. Clonar el código fuente en una subcarpeta para respetar la estructura ../library y ../output del proyecto
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: guitarix-vst
+          submodules: recursive
+
+      # 2. Configurar herramientas de compilación de Visual Studio 2022 (MSBuild)
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      # 3. Cachear vcpkg para que futuras compilaciones tarden minutos en lugar de horas
+      - name: Cache vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            library/vcpkg/installed
+            library/vcpkg/packages
+            library/vcpkg/buildtrees
+          key: ${{ runner.os }}-vcpkg-guitarix-x64
+
+      # 4. Clonar e instalar dependencias en ../library/vcpkg (ruta relativa esperada por el .sln)
+      - name: Install dependencies via vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path library
+          if (-not (Test-Path "library/vcpkg/.git")) {
+            git clone https://github.com library/vcpkg
+            # Opcional: si alguna librería moderna da error, descomenta la siguiente línea para usar el commit original del autor:
+            git -C library/vcpkg checkout 38bb87c55
+            .\library\vcpkg\bootstrap-vcpkg.bat
+          }
+          
+          # Instalar dependencias dinámicas (x64-windows) y libsndfile estática según indica el README del proyecto
+          .\library\vcpkg\vcpkg.exe install `
+            glib:x64-windows `
+            glibmm:x64-windows `
+            fftw3:x64-windows `
+            libsndfile:x64-windows-static `
+            boost-iostreams:x64-windows `
+            boost-format:x64-windows `
+            boost-thread:x64-windows `
+            eigen3:x64-windows `
+            pthreads:x64-windows
+
+      # 5. Compilar el proyecto VST3 con MSBuild en modo Release x64
+      - name: Build VST3 Plugin
+        shell: pwsh
+        run: |
+          $sln = Get-ChildItem -Path "guitarix-vst/Builds" -Filter "*.sln" -Recurse | Select-Object -First 1
+          Write-Host "Compilando solución: $($sln.FullName)"
+          msbuild $sln.FullName /p:Configuration=Release /p:Platform=x64 /m /p:WindowsTargetPlatformVersion=10.0
+
+      # 6. Empaquetar el .vst3 y las DLLs dinámicas necesarias de vcpkg
+      - name: Collect VST3 and Runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_package
+          
+          # Buscar el bundle o archivo .vst3 generado (usualmente en output/ o Builds/)
+          Get-ChildItem -Path . -Filter "*.vst3" -Recurse | Copy-Item -Destination "release_package" -Recurse -Force
+          
+          # Copiar las DLLs dinámicas de vcpkg (necesarias para que el plugin cargue en Windows)
+          New-Item -ItemType Directory -Force -Path release_package/vcpkg_dlls
+          Copy-Item -Path "library/vcpkg/installed/x64-windows/bin/*.dll" -Destination "release_package/vcpkg_dlls" -Force
+
+      # 7. Subir el paquete como Artifact descargable
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Guitarix-VST3-Windows-x64
+          path: release_package/
